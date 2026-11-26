@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Fold 8 Wallpapers</title>
+  <meta name="description" content="Transforme qualquer imagem em wallpaper 4K otimizado para as telas interna e externa do Galaxy Z Fold 8.">
+  <meta name="theme-color" content="#0b0d12">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect x='6' y='10' width='24' height='44' rx='5' fill='%237c9cff'/><rect x='34' y='10' width='24' height='44' rx='5' fill='%23b38cff'/></svg>">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <span class="logo" aria-hidden="true"><i></i><i></i></span>
+      <div>
+        <h1>Fold 8 Wallpapers</h1>
+        <p>Upload → upscale 4K → wallpaper perfeito para tela interna e externa.</p>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <!-- 1. Upload -->
+    <section id="drop" class="drop" tabindex="0">
+      <input id="file" type="file" accept="image/*" hidden>
+      <div class="drop-inner">
+        <svg viewBox="0 0 24 24" width="40" height="40" aria-hidden="true"><path fill="currentColor" d="M19 13v6H5v-6H3v6a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-6h-2Zm-6-8.17 2.59 2.58L17 6l-5-5-5 5 1.41 1.41L11 4.83V16h2V4.83Z"/></svg>
+        <strong>Toque para escolher uma imagem</strong>
+        <span>ou arraste / cole (Ctrl+V). JPG, PNG, WEBP…</span>
+      </div>
+    </section>
+
+    <section id="workspace" hidden>
+      <!-- Info da imagem -->
+      <div class="card source-info">
+        <img id="thumb" alt="Imagem enviada">
+        <div>
+          <div id="srcName" class="mono"></div>
+          <div id="srcDims" class="muted"></div>
+          <button id="changeBtn" class="btn ghost small">Trocar imagem</button>
+        </div>
+      </div>
+
+      <!-- Configurações -->
+      <div class="card settings">
+        <div class="field">
+          <label>Modelo</label>
+          <div class="seg" id="modelSeg">
+            <button data-v="fold8" class="on">Z Fold 8</button>
+            <button data-v="ultra">Z Fold 8 Ultra</button>
+          </div>
+        </div>
+        <div class="field">
+          <label>Melhoria de qualidade</label>
+          <div class="seg" id="aiSeg">
+            <button data-v="medium" class="on">IA qualidade</button>
+            <button data-v="slim">IA rápida</button>
+            <button data-v="off">Sem IA</button>
+          </div>
+          <small class="muted">IA (Real-ESRGAN no navegador) recria detalhes ao ampliar. Roda 100% no seu aparelho — nada é enviado.</small>
+        </div>
+        <div class="field row">
+          <label for="sharp">Nitidez <span id="sharpVal" class="muted">60</span></label>
+          <input id="sharp" type="range" min="0" max="150" value="60">
+        </div>
+        <div class="field row">
+          <label for="vivid">Cor / contraste <span id="vividVal" class="muted">5%</span></label>
+          <input id="vivid" type="range" min="0" max="30" value="5">
+        </div>
+        <div class="field">
+          <label>Formato</label>
+          <div class="seg" id="fmtSeg">
+            <button data-v="png" class="on">PNG (sem perdas)</button>
+            <button data-v="jpeg">JPG 97%</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Telas -->
+      <h2 class="section-title">Enquadramento <small class="muted">arraste para mover · pinça/scroll para zoom</small></h2>
+      <div id="targets" class="targets"></div>
+
+      <div class="actions">
+        <button id="genBtn" class="btn primary">Gerar wallpapers</button>
+      </div>
+
+      <div id="progress" class="card progress" hidden>
+        <div class="bar"><i id="barFill"></i></div>
+        <div id="progressText" class="muted">Preparando…</div>
+      </div>
+
+      <!-- Resultados -->
+      <section id="results" hidden>
+        <h2 class="section-title">Prontos</h2>
+        <div id="resultGrid" class="results"></div>
+        <div class="actions">
+          <button id="zipBtn" class="btn primary">Baixar tudo (.zip)</button>
+        </div>
+        <p class="muted tip web-only">No celular: abra a imagem baixada na Galeria → ⋮ → <em>Definir como papel de parede</em>. Use a versão “Interna” com o aparelho aberto e “Externa” com ele fechado.</p>
+        <p class="muted tip native-only">“Definir como papel de parede” abre o seletor do sistema — escolha a tela (principal / capa) e bloqueio / início. Use “Interna” para a tela aberta e “Externa” para a tela de capa.</p>
+      </section>
+    </section>
+  </main>
+
+  <footer class="muted">
+    Resoluções: Fold 8 — interna 2448×1848, externa 1248×1972 · Fold 8 Ultra — interna 2256×2504, externa 1080×2520 · 4K 3840×2160.
+    <br>Processamento 100% local. Suas imagens nunca saem do aparelho.
+  </footer>
+
+  <template id="targetTpl">
+    <div class="card target">
+      <div class="target-head">
+        <div>
+          <strong class="t-name"></strong>
+          <div class="muted t-dims mono"></div>
+        </div>
+        <label class="switch"><input type="checkbox" class="t-enabled" checked><span></span></label>
+      </div>
+      <div class="frame-wrap"><canvas class="frame"></canvas></div>
+      <div class="seg tiny t-mode">
+        <button data-v="cover" class="on">Preencher</button>
+        <button data-v="fit">Inteira + fundo</button>
+      </div>
+      <div class="t-controls">
+        <input type="range" class="t-zoom" min="100" max="400" value="100" aria-label="Zoom">
+        <button class="btn ghost small t-rotate" title="Girar orientação">⟳</button>
+        <button class="btn ghost small t-reset" title="Centralizar">⊙</button>
+      </div>
+      <div class="t-quality muted"></div>
+    </div>
+  </template>
+
+  <script src="vendor/pica.min.js"></script>
+  <script src="vendor/jszip.min.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

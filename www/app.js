@@ -36,8 +36,12 @@ const LIB = {
 // Ponte nativa (presente só no APK Android)
 const NATIVE = window.AndroidBridge || null;
 
-const MAX_SRC_PIXELS = 40e6;   // limita imagens gigantes ao carregar
-const MAX_AI_OUT_PIXELS = 48e6; // limite de memória da saída da IA
+// Limites de memória (WebView de celular cai se passar disso)
+const MAX_SRC_PIXELS = 16e6;    // imagem de origem (ex.: 4900×3260)
+const MAX_AI_OUT_PIXELS = 16e6; // imagem ampliada pela IA
+const PREVIEW_MAX = 1600;       // lado maior da cópia usada nas prévias
+const AI_TILE = 128;            // bloco processado pela IA por vez
+const AI_PAD = 8;               // sobreposição entre blocos (evita costuras)
 const AI_MIN_GAIN = 1.4;       // abaixo disso, Lanczos já basta
 
 // ---------- Estado ----------
@@ -67,6 +71,10 @@ function makeCanvas(w, h) {
   c.width = Math.max(1, Math.round(w));
   c.height = Math.max(1, Math.round(h));
   return c;
+}
+// Libera a memória de canvases temporários imediatamente (GC do celular é lento)
+function free(...cs) {
+  for (const c of cs) if (c) { c.width = 0; c.height = 0; }
 }
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 const nextFrame = () => new Promise(r => requestAnimationFrame(() => r()));
@@ -137,9 +145,19 @@ function neededScale(t) {
 const drop = $('#drop');
 const fileInput = $('#file');
 
-drop.addEventListener('click', () => fileInput.click());
-drop.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') fileInput.click(); });
-$('#changeBtn').addEventListener('click', () => fileInput.click());
+// No APK a foto é escolhida e reduzida pelo Android (suporta HEIC e fotos de 200 MP)
+function pickImage() {
+  if (state.busy) return;
+  if (NATIVE && NATIVE.pickImage) NATIVE.pickImage();
+  else fileInput.click();
+}
+window.nativeImageLoading = () => {
+  drop.querySelector('strong').textContent = 'Abrindo imagem…';
+  $('#srcDims').textContent = 'Abrindo imagem…';
+};
+drop.addEventListener('click', pickImage);
+drop.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') pickImage(); });
+$('#changeBtn').addEventListener('click', pickImage);
 fileInput.addEventListener('change', () => fileInput.files[0] && loadFile(fileInput.files[0]));
 ['dragenter', 'dragover'].forEach(ev => document.addEventListener(ev, e => { e.preventDefault(); drop.classList.add('over'); }));
 ['dragleave', 'drop'].forEach(ev => document.addEventListener(ev, e => { e.preventDefault(); drop.classList.remove('over'); }));
@@ -153,12 +171,15 @@ document.addEventListener('paste', e => {
 });
 
 // Imagem compartilhada pela Galeria (APK: "Compartilhar → Fold 8 Wallpapers")
-window.loadSharedUrl = async url => {
+window.loadSharedUrl = async (url, name, origW, origH) => {
   try {
     const blob = await (await fetch(url)).blob();
     const ext = (blob.type.split('/')[1] || 'jpg').replace('jpeg', 'jpg');
-    loadFile(new File([blob], `compartilhada.${ext}`, { type: blob.type }));
-  } catch (e) { console.error(e); }
+    loadFile(new File([blob], name || `imagem.${ext}`, { type: blob.type }), origW, origH);
+  } catch (e) {
+    console.error(e);
+    alert('Não consegui abrir essa imagem.');
+  }
 };
 
 async function decodeImage(file) {
@@ -178,7 +199,7 @@ async function decodeImage(file) {
   }
 }
 
-async function loadFile(file) {
+async function loadFile(file, origW, origH) {
   if (state.busy) return;
   let bmp;
   try {
@@ -191,14 +212,25 @@ async function loadFile(file) {
   let h = bmp.naturalHeight || bmp.height;
   let s = 1;
   if (w * h > MAX_SRC_PIXELS) s = Math.sqrt(MAX_SRC_PIXELS / (w * h));
+  if (state.src) free(state.src.canvas, state.src.preview);
   const canvas = makeCanvas(w * s, h * s);
   canvas.getContext('2d').drawImage(bmp, 0, 0, canvas.width, canvas.height);
   if (bmp.close) bmp.close();
 
-  state.src = { canvas, w: canvas.width, h: canvas.height, name: file.name || 'imagem' };
-  $('#thumb').src = canvas.toDataURL('image/jpeg', 0.7);
+  // cópia pequena para prévias rápidas
+  const ps = Math.min(1, PREVIEW_MAX / Math.max(canvas.width, canvas.height));
+  const preview = makeCanvas(canvas.width * ps, canvas.height * ps);
+  const pctx = preview.getContext('2d');
+  pctx.imageSmoothingQuality = 'high';
+  pctx.drawImage(canvas, 0, 0, preview.width, preview.height);
+
+  state.src = { canvas, preview, w: canvas.width, h: canvas.height, name: file.name || 'imagem' };
+  $('#thumb').src = preview.toDataURL('image/jpeg', 0.7);
   $('#srcName').textContent = state.src.name;
-  $('#srcDims').textContent = `${w}×${h}px` + (s < 1 ? ` (reduzida p/ ${canvas.width}×${canvas.height})` : '');
+  const ow = origW || w, oh = origH || h;
+  $('#srcDims').textContent = `${ow}×${oh}px` +
+    (canvas.width !== ow ? ` (usando ${canvas.width}×${canvas.height})` : '');
+  drop.querySelector('strong').textContent = 'Toque para escolher uma imagem';
   drop.hidden = true;
   $('#workspace').hidden = false;
   clearResults();
@@ -340,7 +372,8 @@ function drawPreview(t) {
   canvas.height = Math.round(dh * dpr);
   const ctx = canvas.getContext('2d');
   ctx.imageSmoothingQuality = 'high';
-  paint(ctx, state.src.canvas, t, canvas.width, canvas.height, 1, true);
+  const pv = state.src.preview;
+  paint(ctx, pv, t, canvas.width, canvas.height, pv.width / state.src.w);
 
   $('.t-dims', node).textContent = `${tw} × ${th}`;
   $('.t-zoom', node).disabled = v.mode !== 'cover';
@@ -348,7 +381,7 @@ function drawPreview(t) {
 }
 
 // Desenha um alvo num contexto (usado no preview e no fundo do modo "fit")
-function paint(ctx, img, t, W, H, imgScale, preview) {
+function paint(ctx, img, t, W, H, imgScale) {
   const v = state.views[t.id];
   ctx.clearRect(0, 0, W, H);
   if (v.mode === 'cover') {
@@ -384,6 +417,7 @@ function drawBlurBackground(ctx, img, W, H) {
   ctx.fillStyle = 'rgba(0,0,0,.28)';
   ctx.fillRect(0, 0, W, H);
   ctx.restore();
+  free(small, blurred);
 }
 
 function updateQuality(t) {
@@ -434,40 +468,74 @@ async function getUpscaler(kind, s) {
   return up;
 }
 
-async function aiUpscale(canvas, need, onProg) {
+// Amplia em blocos de tamanho fixo: memória constante e shaders reaproveitados.
+async function aiUpscale(src, need, onProg) {
   const kind = state.ai;
-  const s = need <= 2 ? 2 : need <= 3 ? 3 : 4;
-  // limita memória: reduz a entrada se a saída ficaria grande demais
-  let input = canvas;
-  const outPx = canvas.width * canvas.height * s * s;
-  if (outPx > MAX_AI_OUT_PIXELS) {
-    const k = Math.sqrt(MAX_AI_OUT_PIXELS / outPx);
-    input = makeCanvas(canvas.width * k, canvas.height * k);
-    await resizeHQ(canvas, input, 0);
+  const s = need <= 2.3 ? 2 : need <= 3.4 ? 3 : 4;
+
+  // reduz a entrada se a saída passaria do limite de memória
+  let input = src;
+  const maxIn = MAX_AI_OUT_PIXELS / (s * s);
+  if (src.width * src.height > maxIn) {
+    const k = Math.sqrt(maxIn / (src.width * src.height));
+    input = makeCanvas(src.width * k, src.height * k);
+    await resizeHQ(src, input, 0);
   }
+
   onProg(0, `Carregando modelo de IA (${kind === 'slim' ? 'rápido' : 'qualidade'}, ×${s})…`);
   const up = await getUpscaler(kind, s);
-  onProg(0, `Ampliando com IA ×${s} (${input.width}×${input.height} → ${input.width * s}×${input.height * s})…`);
-  const pixels = tf.browser.fromPixels(input);
-  let out;
+
+  const W = input.width, H = input.height;
+  const TW = Math.min(W, AI_TILE + 2 * AI_PAD);
+  const TH = Math.min(H, AI_TILE + 2 * AI_PAD);
+  const out = makeCanvas(W * s, H * s);
+  const octx = out.getContext('2d');
+  const tileIn = makeCanvas(TW, TH);
+  const tctx = tileIn.getContext('2d', { willReadFrequently: true });
+  const tileOut = makeCanvas(1, 1);
+  const cols = Math.ceil(W / AI_TILE), rows = Math.ceil(H / AI_TILE);
+  const total = cols * rows;
+  let n = 0;
+  onProg(0, `Ampliando com IA ×${s} (${W}×${H} → ${W * s}×${H * s})…`);
+
   try {
-    out = await up.upscale(pixels, {
-      output: 'tensor',
-      patchSize: 64,
-      padding: 6,
-      awaitNextFrame: true,
-      progress: p => onProg(p * 100),
-    });
+    for (let ty = 0; ty < rows; ty++) {
+      for (let tx = 0; tx < cols; tx++) {
+        const x = tx * AI_TILE, y = ty * AI_TILE;
+        const w = Math.min(AI_TILE, W - x), h = Math.min(AI_TILE, H - y);
+        // janela de tamanho fixo com margem, deslocada para dentro da imagem
+        const x0 = clamp(x - AI_PAD, 0, W - TW), y0 = clamp(y - AI_PAD, 0, H - TH);
+        tctx.clearRect(0, 0, TW, TH);
+        tctx.drawImage(input, x0, y0, TW, TH, 0, 0, TW, TH);
+
+        const inT = tf.browser.fromPixels(tileIn);
+        let res;
+        try { res = await up.upscale(inT, { output: 'tensor' }); } finally { inT.dispose(); }
+        const px = tf.tidy(() => {
+          const r = res.rank === 4 ? res.squeeze([0]) : res;
+          return r.slice([(y - y0) * s, (x - x0) * s, 0], [h * s, w * s, 3])
+            .clipByValue(0, 255).round().toInt();
+        });
+        res.dispose();
+        tileOut.width = w * s;
+        tileOut.height = h * s;
+        await tf.browser.toPixels(px, tileOut);
+        px.dispose();
+        octx.drawImage(tileOut, x * s, y * s);
+
+        n++;
+        onProg((n / total) * 100);
+        if (n % 3 === 0) await new Promise(r => setTimeout(r, 0));
+      }
+    }
+  } catch (e) {
+    free(out);
+    throw e;
   } finally {
-    pixels.dispose();
+    free(tileIn, tileOut);
+    if (input !== src) free(input);
   }
-  const int = tf.tidy(() => out.clipByValue(0, 255).round().toInt());
-  out.dispose();
-  const [h, w] = int.shape;
-  const result = makeCanvas(w, h);
-  await tf.browser.toPixels(int, result);
-  int.dispose();
-  return result;
+  return out;
 }
 
 // ---------- Geração ----------
@@ -479,11 +547,13 @@ async function generate() {
   if (!targets.length) return alert('Ative pelo menos uma tela.');
   state.busy = true;
   $('#genBtn').disabled = true;
+  NATIVE?.keepAwake?.(true);
   clearResults();
+  let master = null;
 
   try {
     const need = Math.max(...targets.map(neededScale));
-    let master = state.src.canvas;
+    master = state.src.canvas;
     let note = '';
 
     // 1) Upscale com IA (uma vez, reaproveitado por todas as telas)
@@ -508,6 +578,8 @@ async function generate() {
       const out = await renderTarget(t, master, ms, tw, th);
       const blob = await new Promise(r =>
         out.toBlob(r, state.fmt === 'png' ? 'image/png' : 'image/jpeg', 0.97));
+      free(out);
+      if (!blob) throw new Error('Memória insuficiente ao salvar a imagem');
       addResult(t, tw, th, blob, note);
     }
     progress(100, 'Pronto!');
@@ -517,8 +589,10 @@ async function generate() {
     console.error(err);
     progress(0, 'Erro: ' + (err.message || err));
   } finally {
+    if (master && master !== state.src.canvas) free(master);
     state.busy = false;
     $('#genBtn').disabled = false;
+    NATIVE?.keepAwake?.(false);
   }
 }
 
@@ -532,12 +606,14 @@ async function renderTarget(t, master, ms, tw, th) {
     const crop = makeCanvas(c.sw * ms, c.sh * ms);
     crop.getContext('2d').drawImage(master, c.sx * ms, c.sy * ms, c.sw * ms, c.sh * ms, 0, 0, crop.width, crop.height);
     await resizeHQ(crop, out, state.sharp);
+    free(crop);
   } else {
     drawBlurBackground(ctx, master, tw, th);
     const s = Math.min(tw / master.width, th / master.height);
     const fg = makeCanvas(master.width * s, master.height * s);
     await resizeHQ(master, fg, state.sharp);
     ctx.drawImage(fg, Math.round((tw - fg.width) / 2), Math.round((th - fg.height) / 2));
+    free(fg);
   }
 
   if (state.vivid > 0 && CTX_FILTER) {
@@ -546,6 +622,7 @@ async function renderTarget(t, master, ms, tw, th) {
     const g = graded.getContext('2d');
     g.filter = `contrast(${1 + k * 0.6}) saturate(${1 + k * 1.2})`;
     g.drawImage(out, 0, 0);
+    free(out);
     return graded;
   }
   return out;

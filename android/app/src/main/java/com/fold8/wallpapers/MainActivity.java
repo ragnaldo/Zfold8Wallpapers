@@ -5,16 +5,22 @@ import android.content.ActivityNotFoundException;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Intent;
+import android.database.Cursor;
+import android.graphics.Bitmap;
+import android.graphics.ImageDecoder;
 import android.graphics.Insets;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.provider.MediaStore;
+import android.provider.OpenableColumns;
 import android.util.Base64;
 import android.view.WindowInsets;
+import android.view.WindowManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.MimeTypeMap;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
@@ -24,31 +30,58 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Toast;
 
+import org.json.JSONObject;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * Hospeda o app web (assets/www) num WebView servido por uma origem https local,
- * para que fetch() dos modelos de IA funcione. Adiciona ponte nativa para
- * salvar na galeria e abrir o seletor "Definir como papel de parede".
+ * para que fetch() dos modelos de IA funcione.
+ *
+ * Proteções de memória:
+ *  - a foto é decodificada e reduzida aqui no Android (≤16 MP, suporta HEIC e
+ *    fotos de 200 MP) antes de ir para o WebView;
+ *  - se o processo do WebView morrer por falta de memória, o app NÃO fecha:
+ *    recria o WebView e recarrega a foto.
  */
 public class MainActivity extends Activity {
 
     private static final String HOST = "appassets.androidplatform.net";
     private static final String BASE = "https://" + HOST + "/";
-    private static final int REQ_PICK = 1001;
+    private static final int REQ_FILE_CHOOSER = 1001;
+    private static final int REQ_NATIVE_PICK = 1002;
+    private static final double MAX_SRC_PIXELS = 16e6;
+
+    private final ExecutorService io = Executors.newSingleThreadExecutor();
 
     private WebView web;
     private ValueCallback<Uri[]> fileCallback;
-    private Uri sharedUri;
+
+    // imagem já preparada (reduzida) servida em /__shared
+    private volatile byte[] imgBytes;
+    private volatile String imgMime = "image/jpeg";
+    private volatile String imgName = "imagem.jpg";
+    private volatile int imgOrigW, imgOrigH;
+    private boolean pageReady;
+    private int crashes;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        createWebView();
+        handleIntent(getIntent());
+    }
 
+    private void createWebView() {
+        pageReady = false;
         web = new WebView(this);
         setContentView(web);
 
@@ -66,11 +99,12 @@ public class MainActivity extends Activity {
         s.setAllowContentAccess(false);
         s.setMediaPlaybackRequiresUserGesture(true);
 
+        // Mantém o renderizador com prioridade alta mesmo em segundo plano
+        web.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false);
+
         web.addJavascriptInterface(new Bridge(), "AndroidBridge");
         web.setWebViewClient(new LocalClient());
         web.setWebChromeClient(new Chrome());
-
-        handleIntent(getIntent());
         web.loadUrl(BASE + "index.html");
     }
 
@@ -78,7 +112,6 @@ public class MainActivity extends Activity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         handleIntent(intent);
-        if (sharedUri != null) pushSharedImage();
     }
 
     private void handleIntent(Intent intent) {
@@ -86,14 +119,8 @@ public class MainActivity extends Activity {
             Uri uri = Build.VERSION.SDK_INT >= 33
                     ? intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri.class)
                     : intent.getParcelableExtra(Intent.EXTRA_STREAM);
-            if (uri != null) sharedUri = uri;
+            if (uri != null) prepareImage(uri);
         }
-    }
-
-    private void pushSharedImage() {
-        web.evaluateJavascript(
-                "window.loadSharedUrl && window.loadSharedUrl('" + BASE + "__shared?t=" + System.currentTimeMillis() + "')",
-                null);
     }
 
     @SuppressWarnings("deprecation")
@@ -103,26 +130,87 @@ public class MainActivity extends Activity {
         else super.onBackPressed();
     }
 
-    // ---------- Seletor de arquivo (<input type=file>) ----------
+    // ---------- Escolher e preparar a imagem ----------
+    private void launchPicker(int requestCode) {
+        Intent pick = new Intent(MediaStore.ACTION_PICK_IMAGES);
+        pick.setType("image/*");
+        try {
+            startActivityForResult(pick, requestCode);
+        } catch (ActivityNotFoundException e) {
+            Intent get = new Intent(Intent.ACTION_GET_CONTENT);
+            get.addCategory(Intent.CATEGORY_OPENABLE);
+            get.setType("image/*");
+            startActivityForResult(Intent.createChooser(get, "Escolher imagem"), requestCode);
+        }
+    }
+
+    /** Decodifica (com rotação EXIF), reduz para ≤16 MP e guarda em memória. */
+    private void prepareImage(Uri uri) {
+        js("window.nativeImageLoading && window.nativeImageLoading()");
+        io.execute(() -> {
+            try {
+                ContentResolver cr = getContentResolver();
+                String srcMime = cr.getType(uri);
+                final double[] k = {1};
+                ImageDecoder.Source src = ImageDecoder.createSource(cr, uri);
+                Bitmap bmp = ImageDecoder.decodeBitmap(src, (decoder, info, source) -> {
+                    int w = info.getSize().getWidth(), h = info.getSize().getHeight();
+                    k[0] = Math.min(1.0, Math.sqrt(MAX_SRC_PIXELS / ((double) w * h)));
+                    if (k[0] < 1) {
+                        decoder.setTargetSize(Math.max(1, (int) (w * k[0])), Math.max(1, (int) (h * k[0])));
+                    }
+                    decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
+                });
+                boolean png = "image/png".equals(srcMime) || bmp.hasAlpha();
+                ByteArrayOutputStream out = new ByteArrayOutputStream(8 << 20);
+                bmp.compress(png ? Bitmap.CompressFormat.PNG : Bitmap.CompressFormat.JPEG, png ? 100 : 97, out);
+                imgOrigW = (int) Math.round(bmp.getWidth() / k[0]);
+                imgOrigH = (int) Math.round(bmp.getHeight() / k[0]);
+                bmp.recycle();
+
+                String name = displayName(uri);
+                imgMime = png ? "image/png" : "image/jpeg";
+                imgName = name.replaceFirst("\\.[^.]+$", "") + (png ? ".png" : ".jpg");
+                imgBytes = out.toByteArray();
+                runOnUiThread(this::pushImage);
+            } catch (Exception | OutOfMemoryError e) {
+                toast("Não consegui abrir a imagem: " + e.getMessage());
+            }
+        });
+    }
+
+    private String displayName(Uri uri) {
+        try (Cursor c = getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                String n = c.getString(0);
+                if (n != null) return n;
+            }
+        } catch (Exception ignored) { }
+        return "imagem";
+    }
+
+    private void pushImage() {
+        if (imgBytes == null || !pageReady) return;
+        js("window.loadSharedUrl && window.loadSharedUrl("
+                + JSONObject.quote(BASE + "__shared?t=" + System.currentTimeMillis()) + ","
+                + JSONObject.quote(imgName) + "," + imgOrigW + "," + imgOrigH + ")");
+    }
+
+    private void js(String code) {
+        runOnUiThread(() -> { if (web != null) web.evaluateJavascript(code, null); });
+    }
+
+    // ---------- Seletor de arquivo (<input type=file>, fallback) ----------
     private class Chrome extends WebChromeClient {
         @Override
         public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback, FileChooserParams params) {
             if (fileCallback != null) fileCallback.onReceiveValue(null);
             fileCallback = callback;
-            Intent pick = new Intent(MediaStore.ACTION_PICK_IMAGES);
-            pick.setType("image/*");
             try {
-                startActivityForResult(pick, REQ_PICK);
+                launchPicker(REQ_FILE_CHOOSER);
             } catch (ActivityNotFoundException e) {
-                Intent get = new Intent(Intent.ACTION_GET_CONTENT);
-                get.addCategory(Intent.CATEGORY_OPENABLE);
-                get.setType("image/*");
-                try {
-                    startActivityForResult(Intent.createChooser(get, "Escolher imagem"), REQ_PICK);
-                } catch (ActivityNotFoundException e2) {
-                    fileCallback = null;
-                    return false;
-                }
+                fileCallback = null;
+                return false;
             }
             return true;
         }
@@ -131,13 +219,13 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode != REQ_PICK || fileCallback == null) return;
-        Uri[] result = null;
-        if (resultCode == RESULT_OK && data != null && data.getData() != null) {
-            result = new Uri[]{data.getData()};
+        Uri uri = (resultCode == RESULT_OK && data != null) ? data.getData() : null;
+        if (requestCode == REQ_NATIVE_PICK) {
+            if (uri != null) prepareImage(uri);
+        } else if (requestCode == REQ_FILE_CHOOSER && fileCallback != null) {
+            fileCallback.onReceiveValue(uri == null ? null : new Uri[]{uri});
+            fileCallback = null;
         }
-        fileCallback.onReceiveValue(result);
-        fileCallback = null;
     }
 
     // ---------- Servidor local dos assets ----------
@@ -149,11 +237,8 @@ public class MainActivity extends Activity {
             String path = u.getPath() == null ? "" : u.getPath().replaceFirst("^/", "");
             try {
                 if (path.equals("__shared")) {
-                    if (sharedUri == null) return notFound();
-                    ContentResolver cr = getContentResolver();
-                    String type = cr.getType(sharedUri);
-                    InputStream in = cr.openInputStream(sharedUri);
-                    return ok(type == null ? "image/*" : type, in);
+                    byte[] b = imgBytes;
+                    return b == null ? notFound() : ok(imgMime, new ByteArrayInputStream(b));
                 }
                 if (path.isEmpty()) path = "index.html";
                 if (path.contains("..")) return notFound();
@@ -175,7 +260,28 @@ public class MainActivity extends Activity {
 
         @Override
         public void onPageFinished(WebView view, String url) {
-            if (sharedUri != null) pushSharedImage();
+            pageReady = true;
+            pushImage();
+        }
+
+        /** O renderizador morreu (geralmente falta de memória): recria em vez de fechar o app. */
+        @Override
+        public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+            if (view != web) return true;
+            crashes++;
+            setKeepAwake(false);
+            web = null;
+            view.destroy();
+            if (crashes > 3) {
+                toast("Memória insuficiente. Feche outros apps e reabra o Fold 8 Wallpapers.");
+                finish();
+                return true;
+            }
+            createWebView();
+            Toast.makeText(MainActivity.this,
+                    "Faltou memória e o app foi recuperado. Tente “IA rápida” ou gere uma tela por vez.",
+                    Toast.LENGTH_LONG).show();
+            return true;
         }
     }
 
@@ -203,8 +309,33 @@ public class MainActivity extends Activity {
         return m == null ? "application/octet-stream" : m;
     }
 
+    private void setKeepAwake(boolean on) {
+        runOnUiThread(() -> {
+            if (on) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        });
+    }
+
     // ---------- Ponte JS → nativo ----------
     private class Bridge {
+        /** Abre o seletor de fotos; a imagem volta reduzida via loadSharedUrl. */
+        @JavascriptInterface
+        public void pickImage() {
+            runOnUiThread(() -> {
+                try {
+                    launchPicker(REQ_NATIVE_PICK);
+                } catch (ActivityNotFoundException e) {
+                    toast("Nenhum app de galeria encontrado");
+                }
+            });
+        }
+
+        /** Mantém a tela ligada durante a geração (evita o sistema pausar o app). */
+        @JavascriptInterface
+        public void keepAwake(boolean on) {
+            setKeepAwake(on);
+        }
+
         /** Salva a imagem em Imagens/Fold8Wallpapers. */
         @JavascriptInterface
         public boolean saveImage(String name, String mime, String base64) {
@@ -231,11 +362,6 @@ public class MainActivity extends Activity {
             });
             return true;
         }
-
-        @JavascriptInterface
-        public String platform() {
-            return "android " + Build.VERSION.RELEASE + " " + Build.MODEL;
-        }
     }
 
     private Uri writeToGallery(String name, String mime, String base64) {
@@ -250,7 +376,7 @@ public class MainActivity extends Activity {
         try (OutputStream out = cr.openOutputStream(uri)) {
             if (out == null) throw new IOException("sem stream");
             out.write(Base64.decode(base64, Base64.DEFAULT));
-        } catch (IOException | IllegalArgumentException e) {
+        } catch (IOException | IllegalArgumentException | OutOfMemoryError e) {
             cr.delete(uri, null, null);
             toast("Erro ao salvar: " + e.getMessage());
             return null;
@@ -267,6 +393,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        io.shutdownNow();
         if (web != null) {
             web.removeJavascriptInterface("AndroidBridge");
             web.destroy();
